@@ -3,7 +3,9 @@ package kr.dmu.hospital.integration;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.model.IndexOptions;
+import kr.dmu.hospital.common.DatabaseMigrations;
 import org.bson.Document;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.core.annotation.Order;
@@ -21,10 +23,18 @@ import java.util.Objects;
 @Order(5)
 public class HospitalIndexes implements ApplicationRunner {
 
+    static final String DETAIL_MIGRATION = "hospital-detail-schema-v1";
     private final MongoTemplate mongo;
+    private final DatabaseMigrations migrations;
 
     public HospitalIndexes(MongoTemplate mongo) {
+        this(mongo, new DatabaseMigrations(mongo));
+    }
+
+    @Autowired
+    public HospitalIndexes(MongoTemplate mongo, DatabaseMigrations migrations) {
         this.mongo = mongo;
+        this.migrations = migrations;
     }
 
     @Override
@@ -35,18 +45,21 @@ public class HospitalIndexes implements ApplicationRunner {
             }
         }
         MongoCollection<Document> hospitals = mongo.getCollection("hospitalDetails");
-        MongoCollection<Document> evidence = mongo.getCollection("hospitalEvidence");
         hospitals.createIndex(
             new Document("provider", 1).append("externalId", 1),
             new IndexOptions().unique(true).name("hospital_provider_external_v1")
         );
+        migrations.runOnce(DETAIL_MIGRATION, () -> backfillDetails(hospitals));
+    }
 
+    private void backfillDetails(MongoCollection<Document> hospitals) {
+        MongoCollection<Document> evidence = mongo.getCollection("hospitalEvidence");
         // A missing source period means unknown; a fetch time is never a source period.
         evidence.updateMany(
             new Document("basePeriod", new Document("$exists", false)),
             new Document("$set", new Document("basePeriod", null))
         );
-        // One read of BASIC facts replaces a lookup per hospital, which kept startup (and /api/health) waiting.
+        // Preserve the one-pass evidence lookup; the completed version skips both scans on later starts.
         Map<Object, List<Document>> basicFactsByHospital = new HashMap<>();
         try (MongoCursor<Document> cursor = evidence.find(new Document("kind", "BASIC")).iterator()) {
             while (cursor.hasNext()) {
@@ -54,7 +67,12 @@ public class HospitalIndexes implements ApplicationRunner {
                 basicFactsByHospital.computeIfAbsent(fact.get("hospitalId"), id -> new ArrayList<>()).add(fact);
             }
         }
-        try (MongoCursor<Document> cursor = hospitals.find().iterator()) {
+        Document fields = new Document("location", 1)
+            .append("latitude", 1)
+            .append("longitude", 1)
+            .append("basicFetchedAt", 1)
+            .append("evidence", 1);
+        try (MongoCursor<Document> cursor = hospitals.find().projection(fields).batchSize(100).iterator()) {
             while (cursor.hasNext()) {
                 Document hospital = cursor.next();
                 backfill(hospitals, hospital, basicFactsByHospital.getOrDefault(hospital.get("_id"), List.of()));
@@ -125,7 +143,13 @@ public class HospitalIndexes implements ApplicationRunner {
 
         if (!changes.isEmpty()) {
             // Conditional updates cannot replace fields refreshed by a concurrent request.
-            hospitals.updateOne(filter, new Document("$set", changes));
+            if (
+                hospitals.updateOne(filter, new Document("$set", changes)).getMatchedCount() == 0 &&
+                hospitals.find(new Document("_id", hospital.get("_id"))).projection(new Document("_id", 1)).first() != null
+            )
+                throw new IllegalStateException(
+                    "Hospital details changed during migration. Retry after the active update."
+                );
         }
     }
 
